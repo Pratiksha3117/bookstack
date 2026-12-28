@@ -42,6 +42,13 @@ def create_tables():
             returned_at TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            expires_at TEXT NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
 

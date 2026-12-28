@@ -1,3 +1,5 @@
+from fastapi import Depends
+from auth import hash_password, check_password, create_token, staff_only
 import sqlite3
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -20,7 +22,7 @@ class Book(BaseModel):
 def home():
     return {"message": "Welcome to BookStack"}
 
-@app.post("/books", status_code=201)
+@app.post("/books", status_code=201, dependencies=[Depends(staff_only)])
 def add_book(book: Book):
     conn = get_connection()
     try:
@@ -55,3 +57,39 @@ def search_books(q: str = "", course_code: str = "", language: str = ""):
     rows = conn.execute(sql, values).fetchall()
     conn.close()
     return [dict(row) for row in rows]
+class NewUser(BaseModel):
+    name: str
+    email: str
+    password: str = Field(min_length=8)
+
+class Login(BaseModel):
+    email: str
+    password: str
+
+@app.post("/register", status_code=201)
+def register(user: NewUser):
+    email = user.email.strip().lower()
+    if not email.endswith("@vitstudent.ac.in"):
+        raise HTTPException(400, "Use your VIT student email")
+    conn = get_connection()
+    try:
+        conn.execute("INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+                     (user.name, email, hash_password(user.password)))
+        conn.commit()
+        return {"message": "Registered"}
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Email already registered")
+    finally:
+        conn.close()
+
+@app.post("/login")
+def login(details: Login):
+    conn = get_connection()
+    try:
+        user = conn.execute("SELECT * FROM users WHERE email = ?",
+                            (details.email.strip().lower(),)).fetchone()
+        if user is None or not check_password(details.password, user["password_hash"]):
+            raise HTTPException(401, "Wrong email or password")
+        return {"token": create_token(conn, user["id"])}
+    finally:
+        conn.close()    
