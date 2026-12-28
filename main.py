@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+from auth import current_user
 from fastapi import Depends
 from auth import hash_password, check_password, create_token, staff_only
 import sqlite3
@@ -42,7 +44,7 @@ def add_book(book: Book):
 
 @app.get("/books")
 def search_books(q: str = "", course_code: str = "", language: str = ""):
-    sql = "SELECT * FROM books WHERE (title LIKE ? OR author LIKE ?)"
+    sql = "SELECT * FROM books WHERE total_copies > 0 AND (title LIKE ? OR author LIKE ?)"
     values = [f"%{q}%", f"%{q}%"]
 
     if course_code:
@@ -93,3 +95,118 @@ def login(details: Login):
         return {"token": create_token(conn, user["id"])}
     finally:
         conn.close()    
+
+def now_text():
+    return datetime.now(timezone.utc).isoformat()
+
+def student_only(user=Depends(current_user)):
+    if user["role"] != "student":
+        raise HTTPException(403, "Students only")
+    return user
+
+@app.post("/books/{book_id}/borrow", status_code=201)
+def borrow_book(book_id: int, user=Depends(student_only)):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")  # one borrow at a time
+        book = conn.execute("SELECT * FROM books WHERE id = ? AND total_copies > 0",
+                            (book_id,)).fetchone()
+        if book is None:
+            raise HTTPException(404, "Book not found")
+        loans = conn.execute("SELECT * FROM loans WHERE user_id = ? AND returned_at IS NULL",
+                             (user["id"],)).fetchall()
+        for loan in loans:
+            if loan["due_at"] < now_text():
+                raise HTTPException(409, "Return your overdue books first")
+            if loan["book_id"] == book_id:
+                raise HTTPException(409, "You already have this book")
+        if len(loans) >= 3:
+            raise HTTPException(409, "Borrowing limit reached")
+        if book["available_copies"] == 0:
+            raise HTTPException(409, "No copies available")
+        due = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+        conn.execute("UPDATE books SET available_copies = available_copies - 1 WHERE id = ?",
+                     (book_id,))
+        conn.execute("INSERT INTO loans (user_id, book_id, borrowed_at, due_at) VALUES (?, ?, ?, ?)",
+                     (user["id"], book_id, now_text(), due))
+        conn.commit()
+        return {"message": "Book borrowed", "due_at": due}
+    finally:
+        conn.close()
+
+def get_loans(where, values):
+    conn = get_connection()
+    rows = conn.execute(
+        """SELECT loans.*, books.title, users.name AS student FROM loans
+           JOIN books ON books.id = loans.book_id
+           JOIN users ON users.id = loans.user_id """ + where + " ORDER BY loans.id DESC",
+        values).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+@app.get("/my-loans")
+def my_loans(current: bool = False, user=Depends(student_only)):
+    where = "WHERE loans.user_id = ?"
+    if current:
+        where += " AND returned_at IS NULL"
+    return get_loans(where, (user["id"],))
+
+@app.get("/loans", dependencies=[Depends(staff_only)])
+def all_loans(overdue: bool = False):
+    if overdue:
+        return get_loans("WHERE returned_at IS NULL AND due_at < ?", (now_text(),))
+    return get_loans("", ())
+
+@app.post("/loans/{loan_id}/return", dependencies=[Depends(staff_only)])
+def return_book(loan_id: int):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        loan = conn.execute("SELECT * FROM loans WHERE id = ?", (loan_id,)).fetchone()
+        if loan is None:
+            raise HTTPException(404, "Loan not found")
+        if loan["returned_at"]:
+            raise HTTPException(409, "Already returned")
+        conn.execute("UPDATE loans SET returned_at = ? WHERE id = ?", (now_text(), loan_id))
+        conn.execute("UPDATE books SET available_copies = available_copies + 1 WHERE id = ?",
+                     (loan["book_id"],))
+        conn.commit()
+        return {"message": "Book returned"}
+    finally:
+        conn.close()
+
+@app.put("/books/{book_id}", dependencies=[Depends(staff_only)])
+def edit_book(book_id: int, book: Book):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+        if old is None:
+            raise HTTPException(404, "Book not found")
+        on_loan = old["total_copies"] - old["available_copies"]
+        if book.total_copies < on_loan:
+            raise HTTPException(409, "More copies than that are on loan")
+        conn.execute(
+            """UPDATE books SET isbn = ?, title = ?, author = ?, course_code = ?,
+               subject = ?, language = ?, total_copies = ?, available_copies = ?
+               WHERE id = ?""",
+            (book.isbn, book.title, book.author, book.course_code, book.subject,
+             book.language, book.total_copies, book.total_copies - on_loan, book_id))
+        conn.commit()
+        return {"message": "Book updated"}
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Another book has this ISBN")
+    finally:
+        conn.close()
+
+@app.delete("/books/{book_id}", dependencies=[Depends(staff_only)])
+def remove_book(book_id: int):
+    conn = get_connection()
+    result = conn.execute(
+        """UPDATE books SET total_copies = 0, available_copies = 0
+           WHERE id = ? AND available_copies = total_copies""", (book_id,))
+    conn.commit()
+    conn.close()
+    if result.rowcount == 0:
+        raise HTTPException(409, "Book not found or still on loan")
+    return {"message": "Book removed"}
