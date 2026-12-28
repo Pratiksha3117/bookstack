@@ -49,6 +49,15 @@ def create_tables():
             expires_at TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS waitlist (
+            id INTEGER PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            book_id INTEGER NOT NULL REFERENCES books(id),
+            hold_until TEXT,
+            UNIQUE (user_id, book_id)
+        )
+    """)
     conn.commit()
     conn.close()
 

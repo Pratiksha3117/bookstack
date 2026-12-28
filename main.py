@@ -108,7 +108,7 @@ def student_only(user=Depends(current_user)):
 def borrow_book(book_id: int, user=Depends(student_only)):
     conn = get_connection()
     try:
-        conn.execute("BEGIN IMMEDIATE")  # one borrow at a time
+        conn.execute("BEGIN IMMEDIATE")
         book = conn.execute("SELECT * FROM books WHERE id = ? AND total_copies > 0",
                             (book_id,)).fetchone()
         if book is None:
@@ -122,13 +122,22 @@ def borrow_book(book_id: int, user=Depends(student_only)):
                 raise HTTPException(409, "You already have this book")
         if len(loans) >= 3:
             raise HTTPException(409, "Borrowing limit reached")
-        if book["available_copies"] == 0:
-            raise HTTPException(409, "No copies available")
+
+        update_queue(conn, book_id)
+        mine = conn.execute("SELECT * FROM waitlist WHERE user_id = ? AND book_id = ?",
+                            (user["id"], book_id)).fetchone()
+        has_hold = mine is not None and mine["hold_until"] is not None
+        free = book["available_copies"] - count_holds(conn, book_id)
+        if book["available_copies"] == 0 or (not has_hold and free <= 0):
+            raise HTTPException(409, "No free copy. You can join the waitlist")
+
         due = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
         conn.execute("UPDATE books SET available_copies = available_copies - 1 WHERE id = ?",
                      (book_id,))
         conn.execute("INSERT INTO loans (user_id, book_id, borrowed_at, due_at) VALUES (?, ?, ?, ?)",
                      (user["id"], book_id, now_text(), due))
+        conn.execute("DELETE FROM waitlist WHERE user_id = ? AND book_id = ?",
+                     (user["id"], book_id))
         conn.commit()
         return {"message": "Book borrowed", "due_at": due}
     finally:
@@ -170,6 +179,7 @@ def return_book(loan_id: int):
         conn.execute("UPDATE loans SET returned_at = ? WHERE id = ?", (now_text(), loan_id))
         conn.execute("UPDATE books SET available_copies = available_copies + 1 WHERE id = ?",
                      (loan["book_id"],))
+        update_queue(conn, loan["book_id"])
         conn.commit()
         return {"message": "Book returned"}
     finally:
@@ -192,6 +202,7 @@ def edit_book(book_id: int, book: Book):
                WHERE id = ?""",
             (book.isbn, book.title, book.author, book.course_code, book.subject,
              book.language, book.total_copies, book.total_copies - on_loan, book_id))
+        update_queue(conn, book_id)
         conn.commit()
         return {"message": "Book updated"}
     except sqlite3.IntegrityError:
@@ -205,8 +216,99 @@ def remove_book(book_id: int):
     result = conn.execute(
         """UPDATE books SET total_copies = 0, available_copies = 0
            WHERE id = ? AND available_copies = total_copies""", (book_id,))
+    conn.execute("DELETE FROM waitlist WHERE book_id IN (SELECT id FROM books WHERE id = ? AND total_copies = 0)", (book_id,))
     conn.commit()
     conn.close()
     if result.rowcount == 0:
         raise HTTPException(409, "Book not found or still on loan")
     return {"message": "Book removed"}
+def count_holds(conn, book_id):
+    return conn.execute(
+        "SELECT COUNT(*) FROM waitlist WHERE book_id = ? AND hold_until IS NOT NULL",
+        (book_id,)).fetchone()[0]
+
+def update_queue(conn, book_id):
+    # remove expired holds, then give spare copies to the next in line
+    conn.execute("DELETE FROM waitlist WHERE book_id = ? AND hold_until < ?",
+                 (book_id, now_text()))
+    book = conn.execute("SELECT available_copies FROM books WHERE id = ?",
+                        (book_id,)).fetchone()
+    spare = book["available_copies"] - count_holds(conn, book_id)
+    if spare > 0:
+        until = (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat()
+        conn.execute(
+            """UPDATE waitlist SET hold_until = ? WHERE id IN
+               (SELECT id FROM waitlist WHERE book_id = ? AND hold_until IS NULL
+                ORDER BY id LIMIT ?)""", (until, book_id, spare))
+
+@app.post("/books/{book_id}/waitlist", status_code=201)
+def join_waitlist(book_id: int, user=Depends(student_only)):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        book = conn.execute("SELECT * FROM books WHERE id = ? AND total_copies > 0",
+                            (book_id,)).fetchone()
+        if book is None:
+            raise HTTPException(404, "Book not found")
+        key = (user["id"], book_id)
+        if conn.execute("SELECT 1 FROM loans WHERE user_id = ? AND book_id = ? AND returned_at IS NULL",
+                        key).fetchone():
+            raise HTTPException(409, "You already have this book")
+        update_queue(conn, book_id)
+        if conn.execute("SELECT 1 FROM waitlist WHERE user_id = ? AND book_id = ?", key).fetchone():
+            raise HTTPException(409, "You are already on the waitlist")
+        if book["available_copies"] > count_holds(conn, book_id):
+            raise HTTPException(409, "A copy is free, borrow it now")
+        conn.execute("INSERT INTO waitlist (user_id, book_id) VALUES (?, ?)", key)
+        position = conn.execute("SELECT COUNT(*) FROM waitlist WHERE book_id = ?",
+                                (book_id,)).fetchone()[0]
+        conn.commit()
+        return {"message": "Added to waitlist", "position": position}
+    finally:
+        conn.close()
+
+@app.delete("/books/{book_id}/waitlist")
+def leave_waitlist(book_id: int, user=Depends(student_only)):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        result = conn.execute("DELETE FROM waitlist WHERE user_id = ? AND book_id = ?",
+                              (user["id"], book_id))
+        if result.rowcount == 0:
+            raise HTTPException(404, "You are not on this waitlist")
+        update_queue(conn, book_id)
+        conn.commit()
+        return {"message": "Left the waitlist"}
+    finally:
+        conn.close()
+
+def refresh_all_queues(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    for row in conn.execute("SELECT DISTINCT book_id FROM waitlist").fetchall():
+        update_queue(conn, row["book_id"])
+    conn.commit()
+
+@app.get("/my-waitlist")
+def my_waitlist(user=Depends(student_only)):
+    conn = get_connection()
+    refresh_all_queues(conn)
+    rows = conn.execute(
+        """SELECT w.book_id, books.title, w.hold_until,
+           (SELECT COUNT(*) FROM waitlist x
+            WHERE x.book_id = w.book_id AND x.id <= w.id) AS position
+           FROM waitlist w JOIN books ON books.id = w.book_id
+           WHERE w.user_id = ?""", (user["id"],)).fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
+
+@app.get("/demand", dependencies=[Depends(staff_only)])
+def demand_report():
+    conn = get_connection()
+    refresh_all_queues(conn)
+    rows = conn.execute(
+        """SELECT books.id, books.title, books.total_copies,
+           COUNT(waitlist.id) AS students_waiting
+           FROM waitlist JOIN books ON books.id = waitlist.book_id
+           GROUP BY books.id ORDER BY students_waiting DESC""").fetchall()
+    conn.close()
+    return [dict(row) for row in rows]
