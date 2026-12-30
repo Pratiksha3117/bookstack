@@ -1,3 +1,4 @@
+import math
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from translations import choose_language, translate
@@ -152,6 +153,13 @@ def borrow_book(book_id: int, user=Depends(student_only)):
     finally:
         conn.close()
 
+FINE_PER_DAY = 5
+
+def fine_for(loan):
+    end = datetime.fromisoformat(loan["returned_at"] or now_text())
+    late = (end - datetime.fromisoformat(loan["due_at"])).total_seconds()
+    return max(0, math.ceil(late / 86400)) * FINE_PER_DAY
+
 def get_loans(where, values):
     conn = get_connection()
     rows = conn.execute(
@@ -160,7 +168,7 @@ def get_loans(where, values):
            JOIN users ON users.id = loans.user_id """ + where + " ORDER BY loans.id DESC",
         values).fetchall()
     conn.close()
-    return [dict(row) for row in rows]
+    return [dict(row, fine=fine_for(row)) for row in rows]
 
 @app.get("/my-loans")
 def my_loans(current: bool = False, user=Depends(student_only)):
@@ -341,3 +349,36 @@ def alternatives(book_id: int):
         return [dict(row) for row in rows]
     finally:
         conn.close()
+@app.post("/loans/{loan_id}/renew")
+def renew_loan(loan_id: int, user=Depends(student_only)):
+    conn = get_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        loan = conn.execute(
+            "SELECT * FROM loans WHERE id = ? AND user_id = ? AND returned_at IS NULL",
+            (loan_id, user["id"])).fetchone()
+        if loan is None:
+            raise HTTPException(404, "Loan not found")
+        if loan["due_at"] < now_text():
+            raise HTTPException(409, "Overdue books cannot be renewed")
+        if conn.execute("SELECT 1 FROM renewals WHERE loan_id = ?", (loan_id,)).fetchone():
+            raise HTTPException(409, "Already renewed once")
+        update_queue(conn, loan["book_id"])
+        if conn.execute("SELECT 1 FROM waitlist WHERE book_id = ?", (loan["book_id"],)).fetchone():
+            raise HTTPException(409, "Students are waiting for this book")
+        due = (datetime.fromisoformat(loan["due_at"]) + timedelta(days=14)).isoformat()
+        conn.execute("UPDATE loans SET due_at = ? WHERE id = ?", (due, loan_id))
+        conn.execute("INSERT INTO renewals (loan_id) VALUES (?)", (loan_id,))
+        conn.commit()
+        return {"message": "Renewed", "due_at": due}
+    finally:
+        conn.close()
+
+@app.get("/my-reminders")
+def my_reminders(user=Depends(student_only)):
+    soon = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    loans = get_loans("WHERE loans.user_id = ? AND returned_at IS NULL AND due_at < ?",
+                      (user["id"], soon))
+    for loan in loans:
+        loan["reminder"] = "Overdue" if loan["due_at"] < now_text() else "Due soon"
+    return loans

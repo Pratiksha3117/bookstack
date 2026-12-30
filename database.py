@@ -58,6 +58,11 @@ def create_tables():
             UNIQUE (user_id, book_id)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS renewals (
+            loan_id INTEGER PRIMARY KEY REFERENCES loans(id)
+        )
+    """)
     conn.commit()
     conn.close()
 
