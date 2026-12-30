@@ -1,3 +1,6 @@
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from translations import choose_language, translate
 from datetime import datetime, timedelta, timezone
 from auth import current_user
 from fastapi import Depends
@@ -7,7 +10,13 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from database import get_connection, create_tables
 
-app = FastAPI(title="BookStack")
+app = FastAPI(title="BookStack", dependencies=[Depends(choose_language)])
+
+@app.exception_handler(HTTPException)
+def translated_error(request: Request, error: HTTPException):
+    lang = request.query_params.get("lang", "en")
+    return JSONResponse({"detail": translate(error.detail, lang)},
+                        status_code=error.status_code, headers=error.headers)
 create_tables()
 
 # What a new book must contain
@@ -312,3 +321,23 @@ def demand_report():
            GROUP BY books.id ORDER BY students_waiting DESC""").fetchall()
     conn.close()
     return [dict(row) for row in rows]
+@app.get("/books/{book_id}/alternatives")
+def alternatives(book_id: int):
+    conn = get_connection()
+    try:
+        refresh_all_queues(conn)
+        book = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+        if book is None:
+            raise HTTPException(404, "Book not found")
+        rows = conn.execute(
+            """SELECT books.*, available_copies -
+                 (SELECT COUNT(*) FROM waitlist
+                  WHERE book_id = books.id AND hold_until IS NOT NULL) AS free_copies
+               FROM books
+               WHERE id != ? AND free_copies > 0
+                 AND (UPPER(course_code) = UPPER(?) OR UPPER(subject) = UPPER(?))
+               ORDER BY COALESCE(UPPER(course_code) = UPPER(?), 0) DESC, free_copies DESC""",
+            (book_id, book["course_code"], book["subject"], book["course_code"])).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
